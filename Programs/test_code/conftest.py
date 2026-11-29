@@ -15,6 +15,11 @@ import pytest
 _PROGRAMS = Path(__file__).parent.parent
 sys.path.insert(0, str(_PROGRAMS))
 
+# 실제 .env를 읽지 않게 한다 (config 모듈이 import될 때 load_dotenv를 부르므로 먼저 막음)
+import dotenv  # noqa: E402
+
+dotenv.load_dotenv = lambda *a, **k: False
+
 from sync import state  # noqa: E402
 
 _REAL_STATE_FILES = [
@@ -23,6 +28,7 @@ _REAL_STATE_FILES = [
     Path(str(state.EVENT_MAP_PATH) + ".bak"),
     state.FINGERPRINT_PATH,
     state.LOCK_PATH,
+    _PROGRAMS / "logs" / "sync.log",
 ]
 
 
@@ -80,4 +86,8 @@ def _isolate(tmp_path, monkeypatch):
         monkeypatch.setattr(InstalledAppFlow, "run_local_server", _blocked)
     except ImportError:
         pass
+    # main.py의 로그 폴더도 임시 폴더로 (실제 logs/sync.log에 쓰지 않음)
+    import main as main_mod
+
+    monkeypatch.setattr(main_mod, "_LOG_DIR", tmp_path / "logs")
     yield sync_dir
