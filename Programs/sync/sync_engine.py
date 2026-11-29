@@ -23,6 +23,10 @@ from sync.timestamps import modified_equal, modified_gte
 logger = logging.getLogger(__name__)
 
 
+class MassChangeAbort(Exception):
+    """대량 변경 한도 초과 — 개별 작업 오류처럼 삼키지 않고 회차 전체를 중단한다."""
+
+
 class SyncEngine:
     def __init__(
         self,
@@ -396,6 +400,8 @@ class SyncEngine:
                 if handled:
                     reconciled_g.add(g_id)
                     reconciled_ms.add(ms_id)
+            except MassChangeAbort:
+                raise
             except Exception as e:
                 logger.error(
                     "매핑 일정 보정 실패 (google_id=%s): %s", g_id, e
@@ -582,9 +588,14 @@ class SyncEngine:
             )
             self.stats.added += 1
             logger.debug("Outlook 생성: %s", g_event.get("summary", ""))
+        except MassChangeAbort:
+            raise
         except Exception as e:
             logger.error("Outlook 생성 실패 (google_id=%s): %s", g_event.get("id"), e)
             self.stats.errors += 1
+        else:
+            # 작업 하나가 끝날 때마다 매핑 저장 (중간 예외로 매핑을 잃으면 다음 회차에 중복 생성)
+            self._persist()
 
     def _create_in_google(self, ms_event: dict) -> None:
         try:
@@ -598,9 +609,14 @@ class SyncEngine:
             )
             self.stats.added += 1
             logger.debug("Google 생성: %s", ms_event.get("subject", ""))
+        except MassChangeAbort:
+            raise
         except Exception as e:
             logger.error("Google 생성 실패 (outlook_id=%s): %s", ms_event.get("id"), e)
             self.stats.errors += 1
+        else:
+            # 작업 하나가 끝날 때마다 매핑 저장 (중간 예외로 매핑을 잃으면 다음 회차에 중복 생성)
+            self._persist()
 
     def _update_in_outlook(self, g_event: dict, entry: dict) -> None:
         try:
@@ -614,11 +630,16 @@ class SyncEngine:
             )
             self.stats.updated += 1
             logger.debug("Outlook 수정: %s", g_event.get("summary", ""))
+        except MassChangeAbort:
+            raise
         except Exception as e:
             logger.error(
                 "Outlook 수정 실패 (google_id=%s): %s", g_event.get("id"), e
             )
             self.stats.errors += 1
+        else:
+            # 작업 하나가 끝날 때마다 매핑 저장 (중간 예외로 매핑을 잃으면 다음 회차에 중복 생성)
+            self._persist()
 
     def _update_in_google(self, ms_event: dict, g_id: str, entry: dict) -> None:
         try:
@@ -632,11 +653,16 @@ class SyncEngine:
             )
             self.stats.updated += 1
             logger.debug("Google 수정: %s", ms_event.get("subject", ""))
+        except MassChangeAbort:
+            raise
         except Exception as e:
             logger.error(
                 "Google 수정 실패 (outlook_id=%s): %s", ms_event.get("id"), e
             )
             self.stats.errors += 1
+        else:
+            # 작업 하나가 끝날 때마다 매핑 저장 (중간 예외로 매핑을 잃으면 다음 회차에 중복 생성)
+            self._persist()
 
     def _delete_from_outlook(self, g_id: str, outlook_id: str) -> None:
         try:
@@ -644,9 +670,14 @@ class SyncEngine:
             self._map.remove(g_id)  # 즉시 제거 (다음 sync에서 404 루프 방지)
             self.stats.deleted += 1
             logger.debug("Outlook 삭제: outlook_id=%s", outlook_id)
+        except MassChangeAbort:
+            raise
         except Exception as e:
             logger.error("Outlook 삭제 실패 (outlook_id=%s): %s", outlook_id, e)
             self.stats.errors += 1
+        else:
+            # 작업 하나가 끝날 때마다 매핑 저장 (중간 예외로 매핑을 잃으면 다음 회차에 중복 생성)
+            self._persist()
 
     def _delete_from_google(self, g_id: str, outlook_id: str) -> None:
         try:
@@ -654,11 +685,21 @@ class SyncEngine:
             self._map.remove(g_id)
             self.stats.deleted += 1
             logger.debug("Google 삭제: google_id=%s", g_id)
+        except MassChangeAbort:
+            raise
         except Exception as e:
             logger.error("Google 삭제 실패 (google_id=%s): %s", g_id, e)
             self.stats.errors += 1
+        else:
+            # 작업 하나가 끝날 때마다 매핑 저장 (중간 예외로 매핑을 잃으면 다음 회차에 중복 생성)
+            self._persist()
 
     # ── 상태 저장 ─────────────────────────────────────────────────────────
+
+    def _persist(self) -> None:
+        """매핑만 저장. 저장 실패는 삼키지 않는다(상태를 잃은 채 계속 쓰면 중복이 생김)."""
+        self._map.save()
+
 
     def _save_state(
         self, last_sync_at: str, google_updated_min: str, ms_delta_link: str

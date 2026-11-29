@@ -13,6 +13,13 @@ logger = logging.getLogger(__name__)
 _MAX_RESULTS = 2500
 
 
+def _short_hash(value: str) -> str:
+    """계정·캘린더 ID를 원문 대신 해시로 비교·저장 (개인 정보 원문을 상태 파일에 남기지 않음)."""
+    import hashlib
+
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
+
+
 class GoogleCalendarClient:
     def __init__(
         self,
@@ -93,9 +100,11 @@ class GoogleCalendarClient:
             if event.get("status") == "cancelled":
                 return "cancelled"
             return "active"
-        except HttpError:
+        except Exception as e:
+            # HttpError뿐 아니라 네트워크 시간 초과·소켓 오류 등도 '알 수 없음'으로 보고
+            # 삭제 전파를 보류한다 (예외가 회차 전체를 죽여 상태 저장을 건너뛰지 않게)
             logger.warning(
-                "Google 존재 확인 실패 (id=%s) — 삭제 전파 보류", event_id
+                "Google 존재 확인 실패 (id=%s) — 삭제 전파 보류: %s", event_id, e
             )
             return "unknown"
 
@@ -120,6 +129,15 @@ class GoogleCalendarClient:
         except HttpError as e:
             logger.error("Google 이벤트 수정 실패 (id=%s): %s", event_id, e)
             raise
+
+    def fingerprint(self) -> dict:
+        """연결된 Google 계정·캘린더 지문 (해시만, 원문 저장 안 함). 읽기 전용."""
+        cal = self._service.calendars().get(calendarId=self._cal_id).execute()
+        primary = self._service.calendars().get(calendarId="primary").execute()
+        return {
+            "google_calendar": _short_hash(cal.get("id", "")),
+            "google_account": _short_hash(primary.get("id", "")),
+        }
 
     def list_calendars(self) -> list[dict]:
         """사용자 Google 캘린더 목록 조회 (--list-calendars 용)."""
