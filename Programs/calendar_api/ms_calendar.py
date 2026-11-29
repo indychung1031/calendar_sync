@@ -22,6 +22,52 @@ _OL_APPOINTMENT_CLASS = 26 # olAppointment (item.Class 비교 용)
 
 _HAS_TZ = re.compile(r"[Zz]|[+-]\d{2}:\d{2}$")
 
+# MAPI_E_NOT_FOUND (0x8004010F). pywin32는 HRESULT를 부호 있는 10진수로 담는다.
+_MAPI_E_NOT_FOUND = -2147221233
+_NOT_FOUND_CODES = {_MAPI_E_NOT_FOUND, _MAPI_E_NOT_FOUND & 0xFFFFFFFF}
+# 영어·한국어 Outlook의 '항목 없음' 문구
+_NOT_FOUND_TEXTS = (
+    "not found",
+    "could not find",
+    "could not be found",  # 영어 Outlook: An object could not be found.
+    "8004010f",
+    "지정한 메시지를 찾을 수 없습니다",
+)
+
+
+def _is_not_found(exc: Exception) -> bool:
+    """GetItemFromID 예외가 '항목이 실제로 없음'인지 판별.
+
+    com_error.args = (hresult, 메시지, excepinfo, argerr).
+    excepinfo = (wcode, source, 설명, helpfile, helpcontext, scode).
+    Outlook은 보통 hresult=DISP_E_EXCEPTION, excepinfo의 scode=MAPI_E_NOT_FOUND로 준다.
+    숫자 코드나 알려진 문구가 맞을 때만 True — 그 밖의 오류는 '알 수 없음'으로 남긴다.
+    """
+    codes: list[int] = []
+    texts: list[str] = [str(exc)]
+    args = getattr(exc, "args", ()) or ()
+    for a in args:
+        if isinstance(a, int):
+            codes.append(a)
+        elif isinstance(a, str):
+            texts.append(a)
+        elif isinstance(a, tuple):
+            for x in a:
+                if isinstance(x, int):
+                    codes.append(x)
+                elif isinstance(x, str):
+                    texts.append(x)
+    if any(c in _NOT_FOUND_CODES for c in codes):
+        return True
+    joined = " ".join(texts).lower()
+    return any(tok in joined for tok in _NOT_FOUND_TEXTS)
+
+
+def _short_hash(value: str) -> str:
+    import hashlib
+
+    return hashlib.sha256((value or "").encode("utf-8")).hexdigest()[:16]
+
 
 def _pywint_to_utc(dt) -> str:
     """pywintypes.datetime(로컬 시각) → UTC ISO 문자열 ('YYYY-MM-DDTHH:MM:SSZ')."""
@@ -68,6 +114,7 @@ class OutlookComClient:
         self._app = win32com.client.Dispatch("Outlook.Application")
         self._ns = self._app.GetNamespace("MAPI")
         self._horizon_days = horizon_days
+        self._folder_fallback = False
         self._calendar = self._get_calendar_folder(calendar_name)
         logger.info(
             "Outlook COM 연결 완료 (캘린더: %s)",
@@ -82,7 +129,20 @@ class OutlookComClient:
             return default.Folders[name]
         except Exception:
             logger.warning("캘린더 폴더 '%s' 없음 → 기본 캘린더 사용", name)
+            self._folder_fallback = True
             return default
+
+    def fingerprint(self) -> dict:
+        """연결된 Outlook 저장소·캘린더 폴더 지문 (해시만). 읽기 전용.
+
+        PC 이전·프로필 재생성으로 저장소가 바뀌면 EntryID가 모두 달라져
+        매핑 일정이 전부 '삭제됨'으로 보일 수 있으므로 동기화 전에 비교한다.
+        """
+        return {
+            "outlook_store": _short_hash(self._calendar.StoreID),
+            "outlook_folder": _short_hash(self._calendar.EntryID),
+            "outlook_folder_fallback": bool(self._folder_fallback),
+        }
 
     # ── 이벤트 조회 (항상 전체 스캔) ─────────────────────────────────────────
 
@@ -198,12 +258,9 @@ class OutlookComClient:
                 return None
             return self._item_to_dict(appt)
         except Exception as e:
-            err = str(e).lower()
-            if any(
-                token in err
-                for token in ("not found", "could not find", "8004010f", "0x8004010f")
-            ):
+            if _is_not_found(e):
                 return None
+
             logger.warning("Outlook 이벤트 조회 실패 (id=%s): %s", entry_id, e)
             raise
 
@@ -218,13 +275,10 @@ class OutlookComClient:
             )
             return "unknown"
         except Exception as e:
-            err = str(e).lower()
-            # MAPI_E_NOT_FOUND 등 — 실제 삭제로 간주
-            if any(
-                token in err
-                for token in ("not found", "could not find", "8004010f", "0x8004010f")
-            ):
+            # MAPI_E_NOT_FOUND(영어·한국어 문구, 숫자 코드) — 실제 삭제로 간주
+            if _is_not_found(e):
                 return "missing"
+
             logger.warning(
                 "Outlook 존재 확인 실패 (id=%s) — 삭제 전파 보류: %s", entry_id, e
             )
