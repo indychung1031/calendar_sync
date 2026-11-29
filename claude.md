@@ -87,9 +87,15 @@ python main.py --quiet           # 로그 파일만 (pythonw / 스케줄러용)
 run_sync.vbs                     # 창 없이 실행 (Task Scheduler 권장)
 python main.py --list-calendars  # Google 캘린더 ID 목록
 python main.py --rebuild-map     # event_map 재구성 (중복 복구)
+python main.py --login           # Google 대화형 로그인 (동기화 실행은 브라우저를 열지 않음)
+python main.py --dry-run         # 미리 보기 (실제 변경·상태 저장 없음)
+python main.py --record-fingerprint  # 기준 계정·저장소 지문 등록
+python main.py --allow-mass-change   # 대량 변경 한도 1회 해제 (미리 보기 확인 후)
 ```
 
 Task Scheduler는 **`wscript.exe` + `run_sync.vbs`** 로 등록 (CMD 창 안 뜸). 로그는 `Programs/logs/sync.log`.
+
+재가동 절차·안전장치(지문·대량 변경 한도·종료 코드)는 `Docs/03_재가동_1단계_안전수정.md` 참조.
 
 ## 로그·에러 처리
 
