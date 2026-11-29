@@ -19,6 +19,10 @@ from sync.sync_engine import MassChangeAbort, SyncEngine
 
 logger = logging.getLogger(__name__)
 
+# 비율 검사: 매핑이 이 건수 이상일 때, 한 회차 삭제(보류 포함)가 이 비율을 넘으면 차단
+_RATIO_MIN_MAPPED = 5
+_MAX_DELETE_RATIO = 0.5
+
 _WRITE_METHODS = {"create_event", "update_event", "delete_event"}
 # 읽기 전용으로 확인된 메서드·속성만 통과시킨다
 _READ_ATTRS = {
@@ -137,6 +141,7 @@ class Plan:
     ops: list[PlannedOp] = field(default_factory=list)
     new_delete_marks: list[str] = field(default_factory=list)  # 이번 회차에 새로 삭제 보류 표시될 google_id
     errors: int = 0
+    total_mapped: int = 0  # 모의 실행 전 매핑 건수 (비율 검사용)
 
     def count(self, op: str) -> int:
         return sum(1 for o in self.ops if o.op == op)
@@ -152,6 +157,16 @@ class Plan:
             reasons.append(
                 f"삭제 {self.count('delete')}건 + 새 삭제 보류 {len(self.new_delete_marks)}건 "
                 f"> 한도 {limits.max_deletes}"
+            )
+        # 비율 검사: 매핑이 적어 건수 한도에 안 걸려도, 절반 넘게 한꺼번에 사라지면
+        # 계정·저장소가 바뀐 사고일 가능성이 크다 (지문이 같아도 막는다)
+        if (
+            self.total_mapped >= _RATIO_MIN_MAPPED
+            and deletes > self.total_mapped * _MAX_DELETE_RATIO
+        ):
+            reasons.append(
+                f"삭제·삭제 보류 {deletes}건이 매핑 {self.total_mapped}건의 "
+                f"{_MAX_DELETE_RATIO:.0%} 초과"
             )
         return reasons
 
@@ -176,6 +191,7 @@ def plan_sync(google, ms, event_map: EventMap, last_sync: LastSync) -> Plan:
         readonly=True,
     )
     before = event_map.pending_ids()
+    before_map = event_map.snapshot()
     engine = SyncEngine(g, m, em, ls)
     engine.run()
     after = em.pending_ids()
@@ -183,6 +199,7 @@ def plan_sync(google, ms, event_map: EventMap, last_sync: LastSync) -> Plan:
         ops=g.ops + m.ops,
         new_delete_marks=sorted(after - before),
         errors=engine.stats.errors,
+        total_mapped=len(before_map),
     )
 
 

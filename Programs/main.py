@@ -23,12 +23,12 @@ from pathlib import Path
 # Programs/ 기준으로 패키지 import가 동작하도록 경로 추가
 sys.path.insert(0, str(Path(__file__).parent))
 
-from auth.google_auth import ReauthRequired, get_credentials
+from auth.google_auth import REAUTH_HINT, ReauthRequired, get_credentials
 from config import Config
 from sync import state as st
 from sync.guard import Limits, plan_sync, run_guarded_sync
 from sync.state import EventMap, LastSync, StateError, acquire_lock, release_lock
-from sync.sync_engine import MassChangeAbort, SyncEngine
+from sync.sync_engine import MassChangeAbort, StateSaveError, SyncEngine
 
 _LOG_DIR = Path(__file__).parent / "logs"
 
@@ -107,14 +107,33 @@ def main(argv: list[str] | None = None) -> int:
     except ReauthRequired as e:
         logger.critical("%s", e)
         return EXIT_REAUTH
-    except (SafetyAbort, StateError, MassChangeAbort) as e:
+    except (SafetyAbort, StateError, MassChangeAbort, StateSaveError) as e:
         logger.critical("안전장치로 중단: %s", e)
         return EXIT_SAFETY
     except Exception as e:
+        if _is_refresh_error(e):
+            # 실행 도중 토큰이 폐기·만료되어 갱신 실패 → 재로그인 필요로 분류
+            logger.critical("Google 토큰 갱신 실패(실행 중): %s — %s", e, REAUTH_HINT)
+            return EXIT_REAUTH
         logger.error("동기화 중 예외 발생: %s", e, exc_info=True)
         return EXIT_ERROR
     finally:
         release_lock()
+
+
+def _is_refresh_error(e: BaseException) -> bool:
+    """google.auth RefreshError(원인 체인 포함)인지."""
+    try:
+        from google.auth.exceptions import RefreshError
+    except ImportError:
+        return False
+    seen = 0
+    while e is not None and seen < 5:
+        if isinstance(e, RefreshError):
+            return True
+        e = e.__cause__ or e.__context__
+        seen += 1
+    return False
 
 
 # ── 준비 단계 ──────────────────────────────────────────────────────────────

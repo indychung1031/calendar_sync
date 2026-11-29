@@ -27,6 +27,13 @@ class MassChangeAbort(Exception):
     """대량 변경 한도 초과 — 개별 작업 오류처럼 삼키지 않고 회차 전체를 중단한다."""
 
 
+class StateSaveError(Exception):
+    """매핑 저장 실패 — 저장 없이 쓰기를 계속하면 중복이 생기므로 회차 전체를 중단한다."""
+
+
+_ABORT_ERRORS = (MassChangeAbort, StateSaveError)
+
+
 class SyncEngine:
     def __init__(
         self,
@@ -400,7 +407,7 @@ class SyncEngine:
                 if handled:
                     reconciled_g.add(g_id)
                     reconciled_ms.add(ms_id)
-            except MassChangeAbort:
+            except _ABORT_ERRORS:
                 raise
             except Exception as e:
                 logger.error(
@@ -588,7 +595,7 @@ class SyncEngine:
             )
             self.stats.added += 1
             logger.debug("Outlook 생성: %s", g_event.get("summary", ""))
-        except MassChangeAbort:
+        except _ABORT_ERRORS:
             raise
         except Exception as e:
             logger.error("Outlook 생성 실패 (google_id=%s): %s", g_event.get("id"), e)
@@ -609,7 +616,7 @@ class SyncEngine:
             )
             self.stats.added += 1
             logger.debug("Google 생성: %s", ms_event.get("subject", ""))
-        except MassChangeAbort:
+        except _ABORT_ERRORS:
             raise
         except Exception as e:
             logger.error("Google 생성 실패 (outlook_id=%s): %s", ms_event.get("id"), e)
@@ -630,7 +637,7 @@ class SyncEngine:
             )
             self.stats.updated += 1
             logger.debug("Outlook 수정: %s", g_event.get("summary", ""))
-        except MassChangeAbort:
+        except _ABORT_ERRORS:
             raise
         except Exception as e:
             logger.error(
@@ -653,7 +660,7 @@ class SyncEngine:
             )
             self.stats.updated += 1
             logger.debug("Google 수정: %s", ms_event.get("subject", ""))
-        except MassChangeAbort:
+        except _ABORT_ERRORS:
             raise
         except Exception as e:
             logger.error(
@@ -670,7 +677,7 @@ class SyncEngine:
             self._map.remove(g_id)  # 즉시 제거 (다음 sync에서 404 루프 방지)
             self.stats.deleted += 1
             logger.debug("Outlook 삭제: outlook_id=%s", outlook_id)
-        except MassChangeAbort:
+        except _ABORT_ERRORS:
             raise
         except Exception as e:
             logger.error("Outlook 삭제 실패 (outlook_id=%s): %s", outlook_id, e)
@@ -685,7 +692,7 @@ class SyncEngine:
             self._map.remove(g_id)
             self.stats.deleted += 1
             logger.debug("Google 삭제: google_id=%s", g_id)
-        except MassChangeAbort:
+        except _ABORT_ERRORS:
             raise
         except Exception as e:
             logger.error("Google 삭제 실패 (google_id=%s): %s", g_id, e)
@@ -698,7 +705,10 @@ class SyncEngine:
 
     def _persist(self) -> None:
         """매핑만 저장. 저장 실패는 삼키지 않는다(상태를 잃은 채 계속 쓰면 중복이 생김)."""
-        self._map.save()
+        try:
+            self._map.save()
+        except Exception as e:
+            raise StateSaveError(f"매핑 저장 실패: {e}") from e
 
 
     def _save_state(

@@ -383,3 +383,65 @@ class TestMainFlow:
         monkeypatch.setattr(main_mod, "_make_google", boom)
         assert main_mod.main(["--quiet"]) == main_mod.EXIT_REAUTH
         assert not st.LOCK_PATH.exists()
+
+# ── 검증 v1 후속: 저장 실패 전파·비율 검사·실행 중 토큰 갱신 실패 ────────
+
+class TestVerificationFollowups:
+    def test_persist_failure_in_reconcile_aborts(self, monkeypatch):
+        """보정 경로의 except가 매핑 저장 실패를 삼키지 않는다."""
+        from sync.sync_engine import StateSaveError
+
+        google, ms = _clients()
+        em, ls = _incremental_state(5)
+        google.get_event.side_effect = lambda gid: _g(gid, updated="2025-07-01T00:00:00Z")
+        ms.get_event.side_effect = lambda oid: _o(oid)
+        ms.check_event_status.return_value = "exists"
+        ms.update_event.side_effect = lambda oid, body: _o(oid, mod="2025-07-01T00:01:00Z")
+
+        def broken_save():
+            raise OSError("디스크 가득 참")
+
+        monkeypatch.setattr(em, "save", broken_save)
+        with pytest.raises(StateSaveError):
+            SyncEngine(google, ms, em, ls).run()
+        assert ms.update_event.call_count == 1
+
+    def test_small_map_all_missing_blocked_by_ratio(self):
+        """매핑이 건수 한도보다 적어도 절반 넘게 사라지면 차단."""
+        google, ms = _clients()
+        em, ls = _incremental_state(8)
+        ms.check_event_status.return_value = "missing"
+        with pytest.raises(MassChangeAbort, match="초과"):
+            run_guarded_sync(google, ms, em, ls, LIMITS)
+        _assert_no_writes(google, ms)
+        assert em.pending_ids() == set()
+
+    def test_few_deletes_in_large_map_allowed(self):
+        google, ms = _clients()
+        em, ls = _incremental_state(20)
+        ms.list_events_delta.return_value = ([_o(f"o{i}") for i in range(1, 20)], "outlook_com_v1")
+        google.get_event.side_effect = lambda gid: _g(gid)
+        google.check_event_status.return_value = "active"
+        ms.check_event_status.return_value = "missing"
+        run_guarded_sync(google, ms, em, ls, LIMITS)
+        assert em.is_outlook_missing_pending("g0")
+
+    def test_refresh_error_during_run_exit_2(self, monkeypatch):
+        from google.auth.exceptions import RefreshError
+
+        cfg = SimpleNamespace(
+            google_credentials_path=Path("x"), google_token_path=Path("y"),
+            google_calendar_id="primary", ms_calendar_id="", sync_recurring_horizon_days=365,
+            sync_max_creates=30, sync_max_updates=50, sync_max_deletes=10,
+        )
+        monkeypatch.setattr(main_mod.Config, "load", classmethod(lambda cls: cfg))
+        google, ms = _fp_clients()
+        google.list_events.side_effect = RefreshError("invalid_grant")
+        monkeypatch.setattr(main_mod, "_make_google", lambda c: google)
+        monkeypatch.setattr(main_mod, "_make_outlook", lambda c: ms)
+        em, ls = _incremental_state(1)
+        em.save(); ls.save()
+        st.save_fingerprint(FP)
+        assert main_mod.main(["--quiet"]) == main_mod.EXIT_REAUTH
+        assert not st.LOCK_PATH.exists()
+        _assert_no_writes(google, ms)

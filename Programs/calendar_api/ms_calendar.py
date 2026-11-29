@@ -25,13 +25,12 @@ _HAS_TZ = re.compile(r"[Zz]|[+-]\d{2}:\d{2}$")
 # MAPI_E_NOT_FOUND (0x8004010F). pywin32는 HRESULT를 부호 있는 10진수로 담는다.
 _MAPI_E_NOT_FOUND = -2147221233
 _NOT_FOUND_CODES = {_MAPI_E_NOT_FOUND, _MAPI_E_NOT_FOUND & 0xFFFFFFFF}
-# 영어·한국어 Outlook의 '항목 없음' 문구
+# MAPI_E_NOT_FOUND의 Outlook 표시 문구(정확한 문장만). 'not found'처럼 넓은 문구는 쓰지 않는다 —
+# 프로필·요소 없음 등 다른 오류까지 '삭제됨'으로 잘못 분류하면 반대편 일정이 지워질 수 있다.
 _NOT_FOUND_TEXTS = (
-    "not found",
-    "could not find",
-    "could not be found",  # 영어 Outlook: An object could not be found.
-    "8004010f",
     "지정한 메시지를 찾을 수 없습니다",
+    "an object could not be found",
+    "8004010f",
 )
 
 
@@ -41,7 +40,8 @@ def _is_not_found(exc: Exception) -> bool:
     com_error.args = (hresult, 메시지, excepinfo, argerr).
     excepinfo = (wcode, source, 설명, helpfile, helpcontext, scode).
     Outlook은 보통 hresult=DISP_E_EXCEPTION, excepinfo의 scode=MAPI_E_NOT_FOUND로 준다.
-    숫자 코드나 알려진 문구가 맞을 때만 True — 그 밖의 오류는 '알 수 없음'으로 남긴다.
+    MAPI_E_NOT_FOUND 숫자 코드나 그 정확한 표시 문구가 있을 때만 True —
+    그 밖의 오류(넓은 'not found' 문구 포함)는 '알 수 없음'으로 남겨 삭제를 보류한다.
     """
     codes: list[int] = []
     texts: list[str] = [str(exc)]

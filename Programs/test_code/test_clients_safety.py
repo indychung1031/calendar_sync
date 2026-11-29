@@ -57,6 +57,8 @@ class TestNotFound:
         (-2147023174, "RPC 서버를 사용할 수 없습니다."),
         (DISP_E_EXCEPTION, "Outlook이 응답하지 않습니다."),
         (-2147417848, "개체가 연결된 클라이언트에서 연결이 끊어졌습니다."),
+        (-2147467259, "The specified profile was not found."),
+        (DISP_E_EXCEPTION, "Could not find the folder."),
     ])
     def test_other_errors_not_treated_as_missing(self, hresult, desc):
         assert not _is_not_found(_com_error(hresult, "오류", 0, desc))
@@ -67,6 +69,11 @@ def _outlook_with(get_item):
     c._ns = MagicMock()
     c._ns.GetItemFromID.side_effect = get_item
     return c
+
+
+def test_broad_english_not_found_top_level_is_unknown():
+    """다른 '찾을 수 없음' 오류(ERROR_NOT_FOUND 등)는 삭제로 보지 않는다."""
+    assert not _is_not_found(pywintypes.com_error(-2147023728, "Element not found.", None, None))
 
 
 class TestOutlookStatus:
