@@ -8,11 +8,30 @@ from dotenv import load_dotenv
 _PROJECT_ROOT = Path(__file__).parent.parent
 load_dotenv(_PROJECT_ROOT / ".env")
 
+# 대량 변경 차단 기본 한도 (.env에서 바꿀 수 있음). 30분 주기 평상시 변경량보다 넉넉히,
+# 계정 교체·상태 손상 같은 사고(수십~수백 건)는 걸리도록 정했다.
+_DEFAULT_MAX_CREATES = 30
+_DEFAULT_MAX_UPDATES = 50
+_DEFAULT_MAX_DELETES = 10
+
 
 def _req(key: str) -> str:
     val = os.getenv(key, "").strip()
     if not val:
         raise ValueError(f"필수 환경 변수 누락: {key} (.env 파일 확인)")
+    return val
+
+
+def _int(key: str, default: int) -> int:
+    raw = os.getenv(key, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError as e:
+        raise ValueError(f"환경 변수 {key}는 정수여야 함") from e
+    if val < 0:
+        raise ValueError(f"환경 변수 {key}는 0 이상이어야 함")
     return val
 
 
@@ -26,6 +45,10 @@ class Config:
 
     sync_recurring_horizon_days: int
 
+    sync_max_creates: int = _DEFAULT_MAX_CREATES
+    sync_max_updates: int = _DEFAULT_MAX_UPDATES
+    sync_max_deletes: int = _DEFAULT_MAX_DELETES
+
     @classmethod
     def load(cls) -> "Config":
         return cls(
@@ -36,4 +59,7 @@ class Config:
             sync_recurring_horizon_days=int(
                 os.getenv("SYNC_RECURRING_HORIZON_DAYS", "365")
             ),
+            sync_max_creates=_int("SYNC_MAX_CREATES", _DEFAULT_MAX_CREATES),
+            sync_max_updates=_int("SYNC_MAX_UPDATES", _DEFAULT_MAX_UPDATES),
+            sync_max_deletes=_int("SYNC_MAX_DELETES", _DEFAULT_MAX_DELETES),
         )
