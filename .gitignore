@@ -10,3 +10,10 @@ token_ms.json
 Programs/sync/*.json
 Programs/sync/*.json.bak
 Programs/logs/*.log
+
+.pytest_cache/
+Programs/sync/sync.lock
+*.tmp
+Programs/sync/*.json.tmp
+_check_*.py
+diagnose_duplicates.py
