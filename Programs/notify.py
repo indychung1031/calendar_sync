@@ -11,7 +11,8 @@
   - 연결 실패(connect_fail, 그 밖의 종료 코드 1): 예약 실행이 연속 CONNECT_FAIL_THRESHOLD(4)회
     실패하면 알림, 이후 해결될 때까지 REPEAT_AFTER["connect_fail"](2시간)마다 다시 알림.
   - 멈춤 원인(reauth·지문·대량 변경·상태 파일, 종료 코드 2·3): 첫 회차에 바로 알림,
-    같은 원인이 계속되면 _DEFAULT_REPEAT(하루)마다 다시 알림. 원인이 바뀌면 바로 알림.
+    같은 원인이 계속되면 _DEFAULT_REPEAT(2시간)마다 다시 알림. 원인이 바뀌면 바로 알림.
+    (2026-12-01 사용자 결정: 하루 → 2시간. 팝업이 110분 뒤 닫히므로 하루 간격이면 대부분 시간 안 보임)
   - 직접 실행(--quiet 아님)의 실패는 화면에 보이므로 상태·알림을 건드리지 않는다(성공은 초기화).
 
 ■ 표시 방식 (Windows 기본 기능만, 새 패키지 없음)
@@ -46,7 +47,7 @@ POPUP_SCRIPT = Path(__file__).parent / "notify_popup.py"
 
 CONNECT_FAIL_THRESHOLD = 4  # 30분 주기 × 4 ≈ 2시간
 # 원인별 반복 간격. 여기 없는 원인(멈춤 4종)은 _DEFAULT_REPEAT.
-_DEFAULT_REPEAT = timedelta(hours=24)
+_DEFAULT_REPEAT = timedelta(hours=2)
 REPEAT_AFTER: dict[str, timedelta] = {"connect_fail": timedelta(hours=2)}
 # 스케줄러 실행 시각이 몇 초~몇 분 어긋나도 반복 회차를 놓치지 않게 두는 여유
 REPEAT_SLACK = timedelta(minutes=5)

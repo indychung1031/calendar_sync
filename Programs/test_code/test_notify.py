@@ -138,7 +138,7 @@ class TestOutlookOff:
         assert status()["consecutive_failures"] == 4
 
 
-# ── 멈춤 4종(하루 반복 유지) ─────────────────────────────────────────────
+# ── 멈춤 4종(2시간 반복, 2026-12-01 사용자 결정) ─────────────────────────
 
 class TestStopCauses:
     @pytest.mark.parametrize("cause", ["reauth", "fingerprint_unregistered", "fingerprint_mismatch",
@@ -147,11 +147,32 @@ class TestStopCauses:
         assert fail(0, cause, code=3) is True
         assert len(sent) == 1
 
-    def test_same_cause_repeats_daily_until_resolved(self, sent):
-        for i in range(48):  # 하루
-            fail(i, "reauth", code=2)
+    @pytest.mark.parametrize("cause,code", [("reauth", 2), ("fingerprint_unregistered", 3),
+                                            ("fingerprint_mismatch", 3), ("folder_fallback", 3),
+                                            ("mass_change", 3), ("state", 3)])
+    def test_same_cause_repeats_every_2_hours_until_resolved(self, sent, cause, code):
+        alerted = [i for i in range(48) if fail(i, cause, code=code)]  # 하루(30분 × 48회)
+        assert alerted == list(range(0, 48, 4))  # 0·2·4…시간째, 멈추지 않음
+        assert len(sent) == 12
+
+    def test_stop_cause_scheduler_jitter_does_not_skip_a_repeat(self, sent):
+        fail(0, "reauth", code=2)
+        assert notify.record_run(2, "reauth", scheduled=True,
+                                 now=at(0) + timedelta(hours=2) - timedelta(minutes=1))
+        assert len(sent) == 2
+
+    def test_stop_cause_not_repeated_before_slack(self, sent):
+        fail(0, "reauth", code=2)
+        assert notify.record_run(2, "reauth", scheduled=True,
+                                 now=at(0) + timedelta(hours=2) - timedelta(minutes=6)) is False
         assert len(sent) == 1
-        fail(48, "reauth", code=2)  # 24시간 뒤
+
+    def test_success_resets_stop_cause_repeat(self, sent):
+        fail(0, "reauth", code=2)
+        fail(1, "reauth", code=2)
+        notify.record_run(0, None, scheduled=True, now=at(2))
+        assert status()["alert_cause"] is None and status()["consecutive_failures"] == 0
+        assert fail(3, "reauth", code=2) is True  # 2시간 전이라도 새 실패 구간이면 바로
         assert len(sent) == 2
 
     def test_cause_change_alerts_immediately(self, sent):
@@ -176,7 +197,10 @@ class TestStopCauses:
             assert short and "—" in line, cause
         assert "python main.py --login" in notify.MESSAGES["reauth"][1]
         assert notify.REPEAT_AFTER["connect_fail"] == timedelta(hours=2)
-        assert notify.repeat_interval("reauth") == timedelta(hours=24)
+        for cause in ("reauth", "fingerprint_unregistered", "fingerprint_mismatch",
+                      "folder_fallback", "mass_change", "state"):
+            assert notify.repeat_interval(cause) == timedelta(hours=2), cause
+        assert notify.REPEAT_SLACK == timedelta(minutes=5)
 
 
 # ── 상태 파일 ────────────────────────────────────────────────────────────
