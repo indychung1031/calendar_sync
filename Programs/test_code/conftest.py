@@ -3,6 +3,7 @@
 
 1. 상태 파일 경로(last_sync·event_map·fingerprint·lock)를 테스트마다 임시 폴더로 바꾼다.
 2. 실제 Outlook(COM Dispatch)·Google(API build)·브라우저 로그인·바탕화면 알림(토스트·팝업 프로세스) 호출을 막는다.
+   Outlook 프로세스 확인은 '실행 중'으로 고정한다(이 PC에서 Outlook이 켜져 있는지에 결과가 좌우되지 않게).
 3. 테스트 세션 전후로 실제 상태 파일의 해시가 같은지 확인한다.
 """
 
@@ -29,7 +30,8 @@ _REAL_STATE_FILES = [
     Path(str(state.EVENT_MAP_PATH) + ".bak"),
     state.FINGERPRINT_PATH,
     state.LOCK_PATH,
-    notify.NOTIFY_STATE_PATH,
+    notify.STATUS_PATH,
+    Path(str(notify.STATUS_PATH) + ".tmp"),
     _PROGRAMS / "logs" / "sync.log",
 ]
 
@@ -100,11 +102,13 @@ def _isolate(tmp_path, monkeypatch):
         monkeypatch.setattr(InstalledAppFlow, "run_local_server", _blocked)
     except ImportError:
         pass
-    # 바탕화면 알림: 기록 파일은 임시 폴더로, 실제 프로세스 실행은 차단
-    monkeypatch.setattr(notify, "NOTIFY_STATE_PATH", sync_dir / "notify_state.json")
+    # 바탕화면 알림: 상태 파일은 임시 폴더로, 실제 프로세스 실행은 차단
+    monkeypatch.setattr(notify, "STATUS_PATH", sync_dir / "sync_status.json")
     monkeypatch.setattr(notify, "subprocess", _BlockedSubprocess)
+    monkeypatch.setattr(notify, "interactive_session", lambda: True)
     # main.py의 로그 폴더도 임시 폴더로 (실제 logs/sync.log에 쓰지 않음)
     import main as main_mod
 
     monkeypatch.setattr(main_mod, "_LOG_DIR", tmp_path / "logs")
+    monkeypatch.setattr(main_mod, "_outlook_process_running", lambda: True)
     yield sync_dir

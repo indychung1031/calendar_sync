@@ -41,6 +41,10 @@ EXIT_SAFETY = 3
 _MAX_MISSING_RATIO_FOR_RECORD = 0.10
 
 
+class OutlookConnectError(RuntimeError):
+    """Outlook COM 연결(Dispatch·MAPI) 실패."""
+
+
 class SafetyAbort(Exception):
     """안전장치(상태 파일·지문)로 동기화를 시작하지 않음."""
 
@@ -110,9 +114,11 @@ def main(argv: list[str] | None = None) -> int:
         logger.warning("다른 동기화 프로세스 실행 중. 종료합니다.")
         return EXIT_OK
 
-    cause = None  # 알림 원인 코드 (notify.MESSAGES 키)
+    cause = None  # 알림 원인 코드 (notify.MESSAGES 키 또는 outlook_off)
     try:
         code = _run(args, logger)
+        if code == EXIT_ERROR:
+            cause = "connect_fail"  # 설정 오류 등 예외 없이 끝난 종료 코드 1
     except ReauthRequired as e:
         logger.critical("%s", e)
         code, cause = EXIT_REAUTH, "reauth"
@@ -126,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
             code, cause = EXIT_REAUTH, "reauth"
         else:
             logger.error("동기화 중 예외 발생: %s", e, exc_info=True)
-            code = EXIT_ERROR
+            code, cause = EXIT_ERROR, _error_cause(e)
     finally:
         release_lock()
 
@@ -143,23 +149,85 @@ def _abort_cause(e: BaseException) -> str:
     return "state"  # StateError·StateSaveError·기타 SafetyAbort(--init 오용 등)
 
 
+def _outlook_process_running() -> bool | None:
+    """OUTLOOK.EXE 프로세스가 있는지 (Windows 프로세스 목록 조회, 읽기 전용). 확인 불가면 None."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD), ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD), ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD), ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(PROCESSENTRY32W)]
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        snap = k.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+        if not snap or snap == wintypes.HANDLE(-1).value:
+            return None
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k.Process32FirstW(snap, ctypes.byref(entry))
+            if not ok:
+                return None
+            while ok:
+                if entry.szExeFile.lower() == "outlook.exe":
+                    return True
+                ok = k.Process32NextW(snap, ctypes.byref(entry))
+            return False
+        finally:
+            k.CloseHandle(snap)
+    except Exception:
+        return None
+
+
+def _is_outlook_com_failure(e: BaseException) -> bool:
+    """Outlook 연결 실패(OutlookConnectError) 또는 COM 오류(원인 체인 포함)인지."""
+    try:
+        from pywintypes import com_error
+    except ImportError:
+        com_error = ()
+    seen = 0
+    while e is not None and seen < 5:
+        if isinstance(e, OutlookConnectError) or (com_error and isinstance(e, com_error)):
+            return True
+        e = e.__cause__ or e.__context__
+        seen += 1
+    return False
+
+
+def _error_cause(e: BaseException) -> str:
+    """종료 코드 1 예외의 원인 코드.
+    Outlook 연결·COM 오류이면서 OUTLOOK.EXE가 실행 중이 아닐 때만 'outlook_off'(알림 없음).
+    프로세스 확인이 안 되면(None) 알리는 쪽으로 'connect_fail'."""
+    if _is_outlook_com_failure(e) and _outlook_process_running() is False:
+        return "outlook_off"
+    return "connect_fail"
+
+
 def _is_sync_mode(args) -> bool:
     return not (args.login or args.dry_run or args.record_fingerprint
                 or args.rebuild_map or args.list_calendars)
 
 
 def _after_run(args, code: int, cause: str | None) -> None:
-    """동기화 모드에서만: 정상이면 알림 기록 초기화, 예약 실행(--quiet)이 멈췄으면 알림.
-    알림 쪽 실패는 종료 코드에 영향을 주지 않는다."""
+    """동기화 모드에서만: 회차 결과를 상태 파일(sync_status.json)에 반영하고,
+    예약 실행(--quiet)이면 반복 규칙에 따라 알림. 알림·상태 쪽 실패는 종료 코드에 영향을 주지 않는다."""
     try:
         if not _is_sync_mode(args):
             return
         import notify
 
-        if code == EXIT_OK:
-            notify.clear()
-        elif cause is not None and args.quiet:
-            notify.notify_stop(cause)
+        notify.record_run(code, cause, scheduled=args.quiet)
     except Exception as e:
         logging.getLogger(__name__).warning("알림 처리 생략: %s", e)
 
@@ -205,7 +273,7 @@ def _make_outlook(cfg: Config):
     try:
         return OutlookComClient(cfg.ms_calendar_id, cfg.sync_recurring_horizon_days)
     except Exception as e:
-        raise RuntimeError(
+        raise OutlookConnectError(
             f"Outlook COM 연결 실패. Outlook이 설치·실행되어 있는지 확인하세요: {e}"
         ) from e
 

@@ -1,12 +1,14 @@
 """
-멈춤 알림 테스트 (가짜 객체만).
+알림·상태 기록 테스트 (가짜 객체만).
 
 실제 토스트·팝업 프로세스는 conftest가 막는다(notify.subprocess 대체).
-여기서는 전송 함수(_send) 또는 subprocess를 가짜로 바꿔 호출 내용만 확인한다.
+여기서는 전송 함수(_send) 또는 subprocess·Win32 API를 가짜로 바꿔 호출 내용만 확인한다.
+시각은 모두 명시적으로 넘긴다(30분 간격 = 예약 실행 주기).
 """
 
 import base64
 import json
+import logging
 import subprocess as real_subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -20,122 +22,228 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import main as main_mod  # noqa: E402
 import notify  # noqa: E402
+import notify_popup  # noqa: E402
 from sync import state as st  # noqa: E402
 from test_code.test_safety import FP, _fp_clients, _g, _incremental_state  # noqa: E402
 
-T0 = datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)
+T0 = datetime(2026, 11, 30, 9, 0, tzinfo=timezone(timedelta(hours=9)))
+STEP = timedelta(minutes=30)
+
+
+def at(i: int) -> datetime:
+    """i번째 예약 실행 시각 (0부터)."""
+    return T0 + STEP * i
 
 
 @pytest.fixture
 def sent(monkeypatch):
-    """_send를 가짜로: 호출 기록, 성공 반환."""
+    """_send를 가짜로: 호출 기록, 표시 성공 반환."""
     calls = []
 
-    def fake(title, body):
+    def fake(title, body, popup_seconds=None):
         calls.append((title, body))
-        return True
+        return {"toast": "ok", "toast_setting": "Enabled", "popup": "ok",
+                "interactive_session": True, "shown": True}
 
     monkeypatch.setattr(notify, "_send", fake)
     return calls
 
 
-# ── 중복 방지 판정 ───────────────────────────────────────────────────────
-
-class TestShouldNotify:
-    def test_first_time(self):
-        assert notify.should_notify("reauth", T0, {})
-
-    def test_same_cause_within_a_day_suppressed(self):
-        s = {"cause": "reauth", "notified_at": T0.isoformat()}
-        assert not notify.should_notify("reauth", T0 + timedelta(hours=23, minutes=59), s)
-
-    def test_same_cause_after_a_day_repeats(self):
-        s = {"cause": "reauth", "notified_at": T0.isoformat()}
-        assert notify.should_notify("reauth", T0 + timedelta(hours=24), s)
-
-    def test_cause_changed_notifies_immediately(self):
-        s = {"cause": "reauth", "notified_at": T0.isoformat()}
-        assert notify.should_notify("mass_change", T0 + timedelta(minutes=30), s)
-
-    def test_broken_timestamp_notifies(self):
-        assert notify.should_notify("reauth", T0, {"cause": "reauth", "notified_at": "깨짐"})
+def status():
+    return json.loads(notify.STATUS_PATH.read_text(encoding="utf-8"))
 
 
-# ── notify_stop / clear ──────────────────────────────────────────────────
+def fail(i, cause="connect_fail", code=1):
+    return notify.record_run(code, cause, scheduled=True, now=at(i))
 
-class TestNotifyStop:
+
+# ── 연결 실패 반복 규칙 ──────────────────────────────────────────────────
+
+class TestConnectFailRule:
+    def test_runs_1_to_3_silent_4th_alerts(self, sent):
+        assert [fail(i) for i in range(3)] == [False, False, False]
+        assert sent == []
+        assert fail(3) is True  # 4회째 (T0+90분)
+        assert len(sent) == 1 and "연결 실패" in sent[0][0]
+        assert status()["consecutive_failures"] == 4
+
+    def test_repeats_every_2_hours_and_never_stops(self, sent):
+        alerted = [i + 1 for i in range(40) if fail(i)]  # 40회 = 20시간
+        assert alerted == [4, 8, 12, 16, 20, 24, 28, 32, 36, 40]
+        assert status()["consecutive_failures"] == 40
+
+    def test_scheduler_jitter_does_not_skip_a_repeat(self, sent):
+        for i in range(4):
+            fail(i)
+        # 2시간에서 1분 모자라게 돌아도(스케줄러 오차) 반복 알림
+        assert notify.record_run(1, "connect_fail", scheduled=True,
+                                 now=at(3) + timedelta(hours=2) - timedelta(minutes=1))
+        assert len(sent) == 2
+
+    def test_success_resets_counter(self, sent):
+        for i in range(4):
+            fail(i)
+        assert len(sent) == 1
+        notify.record_run(0, None, scheduled=True, now=at(4))
+        s = status()
+        assert s["consecutive_failures"] == 0 and s["alert_cause"] is None
+        assert s["last_success_at"] == at(4).isoformat(timespec="seconds")
+        assert [fail(i) for i in range(5, 8)] == [False, False, False]
+        assert fail(8) is True  # 성공 뒤 다시 4회째
+        assert len(sent) == 2
+
+    def test_send_failure_retried_next_run(self, monkeypatch):
+        calls = []
+
+        def failing(title, body, popup_seconds=None):
+            calls.append(title)
+            return {"toast": "fail", "toast_setting": "unknown", "popup": "fail",
+                    "interactive_session": True, "shown": False}
+
+        monkeypatch.setattr(notify, "_send", failing)
+        for i in range(4):
+            fail(i)
+        assert len(calls) == 1
+        s = status()
+        assert s["alert_at"] is None and s["last_notified_at"] is None
+        assert s["last_notify_detail"]["popup"] == "fail"
+        fail(4)  # 5회째: 기록이 없으므로 다시 시도
+        assert len(calls) == 2
+
+    def test_missing_cause_treated_as_connect_fail(self, sent):
+        for i in range(4):
+            notify.record_run(1, None, scheduled=True, now=at(i))
+        assert len(sent) == 1
+        assert status()["last_failure_cause"] == "connect_fail"
+
+
+# ── Outlook 꺼짐 ─────────────────────────────────────────────────────────
+
+class TestOutlookOff:
+    def test_never_alerts(self, sent):
+        for i in range(100):
+            assert fail(i, "outlook_off") is False
+        assert sent == []
+        s = status()
+        assert s["consecutive_failures"] == 0 and s["last_failure_cause"] == "outlook_off"
+
+    def test_neither_increments_nor_resets(self, sent):
+        for i in range(3):
+            fail(i)
+        for i in range(3, 10):
+            fail(i, "outlook_off")
+        assert status()["consecutive_failures"] == 3
+        assert sent == []
+        assert fail(10) is True  # 연결 실패 4회째
+        assert status()["consecutive_failures"] == 4
+
+
+# ── 멈춤 4종(하루 반복 유지) ─────────────────────────────────────────────
+
+class TestStopCauses:
+    @pytest.mark.parametrize("cause", ["reauth", "fingerprint_unregistered", "fingerprint_mismatch",
+                                       "folder_fallback", "mass_change", "state"])
+    def test_first_run_alerts_immediately(self, sent, cause):
+        assert fail(0, cause, code=3) is True
+        assert len(sent) == 1
+
+    def test_same_cause_repeats_daily_until_resolved(self, sent):
+        for i in range(48):  # 하루
+            fail(i, "reauth", code=2)
+        assert len(sent) == 1
+        fail(48, "reauth", code=2)  # 24시간 뒤
+        assert len(sent) == 2
+
+    def test_cause_change_alerts_immediately(self, sent):
+        fail(0, "reauth", code=2)
+        fail(1, "fingerprint_mismatch", code=3)
+        fail(2, "fingerprint_mismatch", code=3)
+        assert len(sent) == 2
+
+    def test_success_then_same_cause_alerts_again(self, sent):
+        fail(0, "mass_change", code=3)
+        notify.record_run(0, None, scheduled=True, now=at(1))
+        fail(2, "mass_change", code=3)
+        assert len(sent) == 2
+
+    def test_unknown_cause_counted_not_alerted(self, sent):
+        assert fail(0, "없는원인") is False
+        assert sent == []
+        assert status()["consecutive_failures"] == 1
+
     def test_every_cause_has_next_step(self):
         for cause, (short, line) in notify.MESSAGES.items():
             assert short and "—" in line, cause
         assert "python main.py --login" in notify.MESSAGES["reauth"][1]
+        assert notify.REPEAT_AFTER["connect_fail"] == timedelta(hours=2)
+        assert notify.repeat_interval("reauth") == timedelta(hours=24)
 
-    def test_shows_once_per_cause_per_day(self, sent):
-        # 30분마다 48회 실행해도 하루 동안 1번만
-        for i in range(48):
-            notify.notify_stop("reauth", now=T0 + timedelta(minutes=30 * i))
-        assert len(sent) == 1
-        assert "재로그인" in sent[0][0] and "--login" in sent[0][1]
-        # 하루가 지나면 다시 1번
-        notify.notify_stop("reauth", now=T0 + timedelta(hours=24))
-        assert len(sent) == 2
 
-    def test_cause_change_shows_again(self, sent):
-        notify.notify_stop("reauth", now=T0)
-        notify.notify_stop("fingerprint_mismatch", now=T0 + timedelta(minutes=30))
-        notify.notify_stop("fingerprint_mismatch", now=T0 + timedelta(minutes=60))
-        assert len(sent) == 2
+# ── 상태 파일 ────────────────────────────────────────────────────────────
 
-    def test_clear_after_recovery_allows_new_alert(self, sent):
-        notify.notify_stop("mass_change", now=T0)
-        notify.clear()
-        notify.notify_stop("mass_change", now=T0 + timedelta(minutes=30))
-        assert len(sent) == 2
+class TestStatusFile:
+    def test_fields_and_no_text(self, sent):
+        for i in range(4):
+            fail(i)
+        s = status()
+        assert set(s) == set(notify.empty_status())
+        assert s["consecutive_failures"] == 4
+        assert s["last_failure_cause"] == "connect_fail" and s["last_exit_code"] == 1
+        assert s["last_notified_cause"] == "connect_fail"
+        assert s["last_notified_at"] == at(3).isoformat(timespec="seconds")
+        assert s["last_notify_detail"] == {"toast": "ok", "toast_setting": "Enabled",
+                                           "popup": "ok", "interactive_session": True}
+        raw = notify.STATUS_PATH.read_text(encoding="utf-8")
+        for text in [m for pair in notify.MESSAGES.values() for m in pair]:
+            assert text not in raw  # 알림 문구·경로가 파일에 없음
+        assert notify.STATUS_PATH.parent == st.EVENT_MAP_PATH.parent
 
-    def test_clear_without_record_writes_nothing(self):
-        notify.clear()
-        assert not notify.NOTIFY_STATE_PATH.exists()
+    def test_last_notified_kept_after_success(self, sent):
+        for i in range(4):
+            fail(i)
+        notify.record_run(0, None, scheduled=True, now=at(4))
+        s = status()
+        assert s["last_notified_at"] == at(3).isoformat(timespec="seconds")
+        assert s["last_success_at"] == at(4).isoformat(timespec="seconds")
 
-    def test_state_file_uses_temp_path_and_holds_no_text(self, sent):
-        notify.notify_stop("state", now=T0)
-        data = json.loads(notify.NOTIFY_STATE_PATH.read_text(encoding="utf-8"))
-        assert data == {"cause": "state", "notified_at": T0.isoformat()}
-        assert notify.NOTIFY_STATE_PATH.parent == st.EVENT_MAP_PATH.parent
+    def test_corrupt_file_treated_as_empty(self, sent):
+        notify.STATUS_PATH.write_text("{깨진", encoding="utf-8")
+        assert fail(0, "reauth", code=2) is True
+        assert status()["consecutive_failures"] == 1
 
-    def test_corrupt_state_file_still_notifies(self, sent):
-        notify.NOTIFY_STATE_PATH.write_text("{깨진", encoding="utf-8")
-        assert notify.notify_stop("reauth", now=T0)
-        assert len(sent) == 1
+    @pytest.mark.parametrize("bad", [-3, "4", True, None])
+    def test_bad_counter_reset(self, sent, bad):
+        notify.STATUS_PATH.write_text(json.dumps({"consecutive_failures": bad}), encoding="utf-8")
+        fail(0)
+        assert status()["consecutive_failures"] == 1
 
-    def test_send_failure_not_recorded_and_retried(self, monkeypatch):
-        calls = []
-        monkeypatch.setattr(notify, "_send", lambda t, b: calls.append(t) or False)
-        assert notify.notify_stop("reauth", now=T0) is False
-        assert not notify.NOTIFY_STATE_PATH.exists()
-        notify.notify_stop("reauth", now=T0 + timedelta(minutes=30))
-        assert len(calls) == 2
+    def test_interactive_failure_changes_nothing(self, sent):
+        assert notify.record_run(1, "connect_fail", scheduled=False, now=at(0)) is False
+        assert not notify.STATUS_PATH.exists()
+        for i in range(4):
+            notify.record_run(3, "reauth", scheduled=False, now=at(i))
+        assert sent == [] and not notify.STATUS_PATH.exists()
 
-    def test_send_exception_swallowed(self, monkeypatch):
-        def boom(t, b):
-            raise RuntimeError("알림 시스템 오류")
+    def test_interactive_success_resets(self, sent):
+        for i in range(3):
+            fail(i)
+        notify.record_run(0, None, scheduled=False, now=at(3))
+        assert status()["consecutive_failures"] == 0
 
-        monkeypatch.setattr(notify, "_send", boom)
-        assert notify.notify_stop("reauth", now=T0) is False
-
-    def test_state_save_failure_swallowed(self, sent, monkeypatch):
+    def test_save_failure_swallowed(self, sent, monkeypatch):
         def broken(data):
             raise OSError("쓰기 불가")
 
-        monkeypatch.setattr(notify, "_save_state", broken)
-        assert notify.notify_stop("reauth", now=T0) is False
-        notify.clear()  # 예외 없음
+        monkeypatch.setattr(notify, "_save_status", broken)
+        assert fail(0, "reauth", code=2) is False
+        assert notify.record_run(0, None, scheduled=True, now=at(1)) is False
 
-    def test_unknown_cause_ignored(self, sent):
-        assert notify.notify_stop("없는원인", now=T0) is False
-        assert sent == []
+    def test_send_exception_swallowed(self, monkeypatch):
+        def boom(*a, **k):
+            raise RuntimeError("알림 시스템 오류")
 
-    def test_real_process_blocked_in_tests(self):
-        # conftest가 subprocess를 막았으므로 실제 전송 경로는 실패(False)로 끝나고 예외는 없다
-        assert notify._send("t", "b") is False
+        monkeypatch.setattr(notify, "_send", boom)
+        assert fail(0, "reauth", code=2) is False
 
 
 # ── 전송 방식 (subprocess 가짜) ──────────────────────────────────────────
@@ -143,15 +251,15 @@ class TestNotifyStop:
 class _FakeSubprocess:
     DEVNULL = real_subprocess.DEVNULL
 
-    def __init__(self, rc=0, run_exc=None, popen_exc=None):
-        self.rc, self.run_exc, self.popen_exc = rc, run_exc, popen_exc
+    def __init__(self, rc=0, stdout=b"setting=Enabled\r\n", run_exc=None, popen_exc=None):
+        self.rc, self.stdout, self.run_exc, self.popen_exc = rc, stdout, run_exc, popen_exc
         self.run_calls, self.popen_calls = [], []
 
     def run(self, args, **kw):
         self.run_calls.append((args, kw))
         if self.run_exc:
             raise self.run_exc
-        return SimpleNamespace(returncode=self.rc)
+        return SimpleNamespace(returncode=self.rc, stdout=self.stdout)
 
     def Popen(self, args, **kw):
         self.popen_calls.append((args, kw))
@@ -165,50 +273,150 @@ BODY = "본문 $(Remove-Item x) `; 줄"
 
 
 class TestTransport:
-    def test_toast_passes_text_via_env_not_command_line(self, monkeypatch):
+    def test_toast_passes_text_via_env_and_reports_setting(self, monkeypatch):
         fake = _FakeSubprocess(rc=0)
         monkeypatch.setattr(notify, "subprocess", fake)
-        assert notify._toast(TITLE, BODY)
+        assert notify._toast(TITLE, BODY) == (True, "Enabled")
         args, kw = fake.run_calls[0]
         assert args[0].lower().endswith("powershell.exe")
         assert TITLE not in " ".join(args) and BODY not in " ".join(args)
         assert kw["env"]["CALSYNC_NOTIFY_TITLE"] == TITLE
-        assert kw["env"]["CALSYNC_NOTIFY_BODY"] == BODY
         assert kw["timeout"] <= 60
         assert kw["creationflags"] & notify._CREATE_NO_WINDOW
         script = base64.b64decode(args[args.index("-EncodedCommand") + 1]).decode("utf-16-le")
         assert "SecurityElement]::Escape($env:CALSYNC_NOTIFY_TITLE)" in script
-        assert "SecurityElement]::Escape($env:CALSYNC_NOTIFY_BODY)" in script
+        assert "$notifier.Setting" in script
+
+    @pytest.mark.parametrize("out,expected", [
+        (b"setting=DisabledForUser\r\n", "DisabledForUser"),
+        (b"setting=DisabledForApplication", "DisabledForApplication"),
+        (b"", "unknown"), (b"setting=<script>", "unknown"), (None, "unknown"),
+    ])
+    def test_setting_parsed_from_known_values_only(self, monkeypatch, out, expected):
+        monkeypatch.setattr(notify, "subprocess", _FakeSubprocess(rc=0, stdout=out))
+        assert notify._toast(TITLE, BODY) == (True, expected)
 
     @pytest.mark.parametrize("kw", [{"rc": 1}, {"run_exc": OSError("없음")},
                                     {"run_exc": real_subprocess.TimeoutExpired("ps", 30)}])
     def test_toast_failure_returns_false(self, monkeypatch, kw):
         monkeypatch.setattr(notify, "subprocess", _FakeSubprocess(**kw))
-        assert notify._toast(TITLE, BODY) is False
+        assert notify._toast(TITLE, BODY)[0] is False
 
-    def test_falls_back_to_popup_without_waiting(self, monkeypatch):
-        fake = _FakeSubprocess(rc=1)
-        monkeypatch.setattr(notify, "subprocess", fake)
-        assert notify._send(TITLE, BODY)
-        assert len(fake.run_calls) == 1 and len(fake.popen_calls) == 1
-        args, kw = fake.popen_calls[0]
-        assert TITLE not in " ".join(args)
-        assert kw["env"]["CALSYNC_NOTIFY_TITLE"] == TITLE
-        assert kw["creationflags"] & notify._DETACHED_PROCESS
-        assert "MessageBoxW" in args[-1]
-
-    def test_toast_ok_skips_popup(self, monkeypatch):
+    def test_popup_always_shown_even_when_toast_ok(self, monkeypatch):
         fake = _FakeSubprocess(rc=0)
         monkeypatch.setattr(notify, "subprocess", fake)
-        assert notify._send(TITLE, BODY)
-        assert fake.popen_calls == []
+        d = notify._send(TITLE, BODY)
+        assert d["shown"] and d["toast"] == "ok" and d["popup"] == "ok"
+        assert len(fake.run_calls) == 1 and len(fake.popen_calls) == 1
 
-    def test_both_fail_returns_false(self, monkeypatch):
+    def test_popup_runs_separate_script_without_waiting_or_focus(self, monkeypatch):
+        fake = _FakeSubprocess(rc=1)
+        monkeypatch.setattr(notify, "subprocess", fake)
+        d = notify._send(TITLE, BODY, popup_seconds=300)
+        assert d["shown"] and d["toast"] == "fail"
+        args, kw = fake.popen_calls[0]
+        assert Path(args[-1]) == notify.POPUP_SCRIPT
+        assert TITLE not in " ".join(args)
+        assert kw["env"]["CALSYNC_NOTIFY_TITLE"] == TITLE
+        assert kw["env"]["CALSYNC_POPUP_SECONDS"] == "300"
+        assert kw["creationflags"] & notify._DETACHED_PROCESS
+        assert "MessageBox" not in " ".join(args)  # 포커스를 가져가는 메시지 상자 안 씀
+
+    def test_both_fail_not_shown(self, monkeypatch):
         monkeypatch.setattr(notify, "subprocess", _FakeSubprocess(rc=1, popen_exc=OSError("x")))
-        assert notify._send(TITLE, BODY) is False
+        assert notify._send(TITLE, BODY)["shown"] is False
+
+    def test_real_process_blocked_in_tests(self):
+        assert notify._send("t", "b")["shown"] is False
+
+    def test_non_interactive_session_logged(self, monkeypatch, caplog):
+        monkeypatch.setattr(notify, "subprocess", _FakeSubprocess(rc=0))
+        monkeypatch.setattr(notify, "interactive_session", lambda: False)
+        with caplog.at_level(logging.WARNING, logger="notify"):
+            d = notify._send(TITLE, BODY)
+        assert d["interactive_session"] is False
+        assert "세션 0" in caplog.text
+
+    def test_demo_touches_no_status(self, monkeypatch):
+        fake = _FakeSubprocess(rc=0)
+        monkeypatch.setattr(notify, "subprocess", fake)
+        d = notify.show_demo()
+        assert d["shown"]
+        assert not notify.STATUS_PATH.exists()
+        env = fake.popen_calls[0][1]["env"]
+        assert env["CALSYNC_NOTIFY_TITLE"].startswith("[시연]")
 
 
-# ── main 통합: 원인 분류·예약 실행에서만 알림·정상 시 초기화 ─────────────
+# ── 팝업 창 (Win32 API 가짜) ─────────────────────────────────────────────
+
+class _FakeLib:
+    """user32/gdi32/kernel32 대용: 호출만 기록하고 1을 돌려준다."""
+
+    def __init__(self, overrides=None):
+        self.calls = []
+        self.overrides = overrides or {}
+
+    def __getattr__(self, name):
+        def fn(*a):
+            self.calls.append((name, a))
+            ov = self.overrides.get(name)
+            return ov(*a) if callable(ov) else (ov if ov is not None else 1)
+        return fn
+
+    def names(self):
+        return [n for n, _ in self.calls]
+
+
+class TestPopupWindow:
+    def _fake_api(self, monkeypatch, find=0):
+        u = _FakeLib({"CreateWindowExW": 123, "GetMessageW": 0, "FindWindowW": find})
+        g, k = _FakeLib(), _FakeLib()
+        monkeypatch.setattr(notify_popup, "_api", lambda: (u, g, k))
+        return u
+
+    def test_topmost_without_activation(self, monkeypatch):
+        u = self._fake_api(monkeypatch)
+        assert notify_popup.show("제목", "본문", "힌트", 60) == 0
+        (_, create_args), = [c for c in u.calls if c[0] == "CreateWindowExW"]
+        ex = create_args[0]
+        assert ex & notify_popup.WS_EX_TOPMOST and ex & notify_popup.WS_EX_NOACTIVATE
+        assert ex & notify_popup.WS_EX_TOOLWINDOW
+        (_, show_args), = [c for c in u.calls if c[0] == "ShowWindow"]
+        assert show_args[1] == notify_popup.SW_SHOWNOACTIVATE
+        (_, pos_args), = [c for c in u.calls if c[0] == "SetWindowPos"]
+        assert pos_args[-1] & notify_popup.SWP_NOACTIVATE
+        (_, timer_args), = [c for c in u.calls if c[0] == "SetTimer"]
+        assert timer_args[2] == 60_000
+        for banned in ("SetForegroundWindow", "SetFocus", "SetActiveWindow", "MessageBoxW"):
+            assert banned not in u.names()
+
+    def test_previous_popup_closed_first(self, monkeypatch):
+        seq = iter([555, 0])
+        u = self._fake_api(monkeypatch, find=lambda *a: next(seq, 0))
+        notify_popup.show("제목", "본문", "힌트", 60)
+        assert ("PostMessageW", (555, notify_popup.WM_CLOSE, 0, 0)) in u.calls
+        assert u.names().index("PostMessageW") < u.names().index("CreateWindowExW")
+
+    def test_selftest_never_shows(self, monkeypatch):
+        u = self._fake_api(monkeypatch)
+        assert notify_popup.main(["--selftest"]) == 0
+        assert "ShowWindow" not in u.names() and "FindWindowW" not in u.names()
+
+    def test_position_bottom_right_of_work_area(self):
+        x, y = notify_popup.popup_position((0, 0, 1920, 1040))
+        assert x == 1920 - notify_popup.WIDTH - notify_popup.MARGIN
+        assert y == 1040 - notify_popup.HEIGHT - notify_popup.MARGIN
+
+    def test_default_lifetime_shorter_than_repeat(self):
+        assert notify_popup.DEFAULT_SECONDS < notify.REPEAT_AFTER["connect_fail"].total_seconds()
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows 전용")
+    def test_real_win32_signatures_hidden_window(self):
+        # 실제 Win32로 창을 '보이지 않게' 만들었다가 바로 닫는다(화면 표시 없음)
+        assert notify_popup.show("점검", "점검", "점검", visible=False) == 0
+
+
+# ── main 통합: 원인 분류·예약 실행에서만 알림·상태 기록 ──────────────────
 
 @pytest.fixture
 def env(monkeypatch, sent):
@@ -227,8 +435,15 @@ def env(monkeypatch, sent):
     return SimpleNamespace(google=google, ms=ms, sent=sent, monkeypatch=monkeypatch)
 
 
-def _causes(sent):
-    return [t for t, _ in sent]
+def _outlook_down(env, running):
+    def boom(c):
+        try:
+            raise OSError("COM 서버 없음")
+        except OSError as e:
+            raise main_mod.OutlookConnectError("Outlook COM 연결 실패") from e
+
+    env.monkeypatch.setattr(main_mod, "_make_outlook", boom)
+    env.monkeypatch.setattr(main_mod, "_outlook_process_running", lambda: running)
 
 
 class TestMainNotify:
@@ -241,6 +456,7 @@ class TestMainNotify:
         env.monkeypatch.setattr(main_mod, "_make_google", boom)
         assert main_mod.main(["--quiet"]) == main_mod.EXIT_REAUTH
         assert len(env.sent) == 1 and "재로그인" in env.sent[0][0]
+        assert status()["last_failure_cause"] == "reauth"
 
     def test_refresh_error_during_run(self, env):
         from google.auth.exceptions import RefreshError
@@ -293,52 +509,96 @@ class TestMainNotify:
         assert main_mod.main(["--quiet"]) == main_mod.EXIT_SAFETY
         assert "상태 파일" in env.sent[0][0]
 
-    def test_repeated_scheduled_runs_alert_once(self, env):
+    def test_repeated_stop_runs_alert_once(self, env):
         for _ in range(5):
             assert main_mod.main(["--quiet"]) == main_mod.EXIT_SAFETY
         assert len(env.sent) == 1
+        assert status()["consecutive_failures"] == 5
 
-    def test_success_clears_then_new_failure_alerts(self, env):
+    def test_success_records_and_resets(self, env):
         assert main_mod.main(["--quiet"]) == main_mod.EXIT_SAFETY  # 미등록
         st.save_fingerprint(FP)
         assert main_mod.main(["--quiet"]) == main_mod.EXIT_OK
-        assert json.loads(notify.NOTIFY_STATE_PATH.read_text(encoding="utf-8")) == {}
+        s = status()
+        assert s["consecutive_failures"] == 0 and s["last_success_at"] and s["last_exit_code"] == 0
         st.FINGERPRINT_PATH.unlink()
         assert main_mod.main(["--quiet"]) == main_mod.EXIT_SAFETY
         assert len(env.sent) == 2
 
-    def test_interactive_run_does_not_alert(self, env):
-        assert main_mod.main([]) == main_mod.EXIT_SAFETY
+    def test_connect_fail_alerts_from_4th_run(self, env):
+        _outlook_down(env, running=True)  # Outlook은 켜져 있는데 연결 실패
+        for n in range(1, 4):
+            assert main_mod.main(["--quiet"]) == main_mod.EXIT_ERROR
+            assert env.sent == [], n
+        assert main_mod.main(["--quiet"]) == main_mod.EXIT_ERROR
+        assert len(env.sent) == 1 and "연결 실패" in env.sent[0][0]
+        s = status()
+        assert s["consecutive_failures"] == 4 and s["last_failure_cause"] == "connect_fail"
+
+    def test_outlook_off_never_alerts(self, env):
+        _outlook_down(env, running=False)
+        for _ in range(10):
+            assert main_mod.main(["--quiet"]) == main_mod.EXIT_ERROR
         assert env.sent == []
+        s = status()
+        assert s["last_failure_cause"] == "outlook_off" and s["consecutive_failures"] == 0
+
+    def test_process_check_unknown_counts_as_connect_fail(self, env):
+        _outlook_down(env, running=None)
+        main_mod.main(["--quiet"])
+        assert status()["last_failure_cause"] == "connect_fail"
+
+    def test_com_error_after_connect_with_outlook_closed_is_off(self, env):
+        from pywintypes import com_error
+
+        st.save_fingerprint(FP)
+        env.ms.fingerprint.side_effect = com_error(-2147023174, "RPC 서버 없음", None, None)
+        env.monkeypatch.setattr(main_mod, "_outlook_process_running", lambda: False)
+        assert main_mod.main(["--quiet"]) == main_mod.EXIT_ERROR
+        assert status()["last_failure_cause"] == "outlook_off"
+
+    def test_non_outlook_error_with_outlook_closed_is_connect_fail(self, env):
+        st.save_fingerprint(FP)
+        env.google.list_events.side_effect = RuntimeError("네트워크 끊김")
+        env.monkeypatch.setattr(main_mod, "_outlook_process_running", lambda: False)
+        assert main_mod.main(["--quiet"]) == main_mod.EXIT_ERROR
+        assert status()["last_failure_cause"] == "connect_fail"
+
+    def test_config_error_counts_as_connect_fail(self, env):
+        def bad(cls):
+            raise ValueError("설정 없음")
+
+        env.monkeypatch.setattr(main_mod.Config, "load", classmethod(bad))
+        for _ in range(4):
+            assert main_mod.main(["--quiet"]) == main_mod.EXIT_ERROR
+        assert len(env.sent) == 1
+
+    def test_interactive_run_does_not_alert_or_record_failure(self, env):
+        assert main_mod.main([]) == main_mod.EXIT_SAFETY
+        assert env.sent == [] and not notify.STATUS_PATH.exists()
 
     @pytest.mark.parametrize("mode", ["--dry-run", "--record-fingerprint"])
-    def test_other_modes_neither_alert_nor_clear(self, env, mode):
-        notify._save_state({"cause": "reauth", "notified_at": T0.isoformat()})
+    def test_other_modes_neither_alert_nor_record(self, env, mode):
+        notify._save_status(dict(notify.empty_status(), consecutive_failures=2))
+        before = notify.STATUS_PATH.read_bytes()
         env.google.check_event_status.return_value = "active"
         main_mod.main([mode, "--quiet"])
         assert env.sent == []
-        assert json.loads(notify.NOTIFY_STATE_PATH.read_text(encoding="utf-8"))["cause"] == "reauth"
+        assert notify.STATUS_PATH.read_bytes() == before
 
-    def test_general_error_does_not_alert(self, env):
-        def boom(c):
-            raise RuntimeError("Outlook COM 연결 실패")
-
-        env.monkeypatch.setattr(main_mod, "_make_outlook", boom)
-        assert main_mod.main(["--quiet"]) == main_mod.EXIT_ERROR
-        assert env.sent == []
-
-    def test_lock_busy_neither_alerts_nor_clears(self, env):
-        notify._save_state({"cause": "reauth", "notified_at": T0.isoformat()})
+    def test_lock_busy_neither_alerts_nor_records(self, env):
+        notify._save_status(dict(notify.empty_status(), consecutive_failures=2))
+        before = notify.STATUS_PATH.read_bytes()
         assert st.acquire_lock()
         try:
             assert main_mod.main(["--quiet"]) == main_mod.EXIT_OK
         finally:
             st.release_lock()
         assert env.sent == []
-        assert json.loads(notify.NOTIFY_STATE_PATH.read_text(encoding="utf-8"))["cause"] == "reauth"
+        assert notify.STATUS_PATH.read_bytes() == before
 
     def test_alert_failure_keeps_exit_code(self, env):
-        def boom(t, b):
+        def boom(*a, **k):
             raise RuntimeError("알림 불가")
 
         env.monkeypatch.setattr(notify, "_send", boom)
@@ -350,7 +610,11 @@ class TestMainNotify:
 
     def test_alert_runs_after_lock_released(self, env):
         seen = []
-        env.monkeypatch.setattr(notify, "_send",
-                                lambda t, b: seen.append(st.LOCK_PATH.exists()) or True)
+
+        def spy(t, b, popup_seconds=None):
+            seen.append(st.LOCK_PATH.exists())
+            return {"shown": True}
+
+        env.monkeypatch.setattr(notify, "_send", spy)
         main_mod.main(["--quiet"])
         assert seen == [False]
