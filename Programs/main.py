@@ -45,6 +45,14 @@ class SafetyAbort(Exception):
     """안전장치(상태 파일·지문)로 동기화를 시작하지 않음."""
 
 
+class FingerprintAbort(SafetyAbort):
+    """지문 미등록·불일치·폴더 대체로 동기화하지 않음. cause는 알림 원인 코드."""
+
+    def __init__(self, message: str, cause: str):
+        super().__init__(message)
+        self.cause = cause
+
+
 def _has_console() -> bool:
     """Windows 콘솔 창이 있는지 (pythonw / VBS 숨김 실행이면 False)."""
     if sys.platform != "win32":
@@ -102,23 +110,58 @@ def main(argv: list[str] | None = None) -> int:
         logger.warning("다른 동기화 프로세스 실행 중. 종료합니다.")
         return EXIT_OK
 
+    cause = None  # 알림 원인 코드 (notify.MESSAGES 키)
     try:
-        return _run(args, logger)
+        code = _run(args, logger)
     except ReauthRequired as e:
         logger.critical("%s", e)
-        return EXIT_REAUTH
+        code, cause = EXIT_REAUTH, "reauth"
     except (SafetyAbort, StateError, MassChangeAbort, StateSaveError) as e:
         logger.critical("안전장치로 중단: %s", e)
-        return EXIT_SAFETY
+        code, cause = EXIT_SAFETY, _abort_cause(e)
     except Exception as e:
         if _is_refresh_error(e):
             # 실행 도중 토큰이 폐기·만료되어 갱신 실패 → 재로그인 필요로 분류
             logger.critical("Google 토큰 갱신 실패(실행 중): %s — %s", e, REAUTH_HINT)
-            return EXIT_REAUTH
-        logger.error("동기화 중 예외 발생: %s", e, exc_info=True)
-        return EXIT_ERROR
+            code, cause = EXIT_REAUTH, "reauth"
+        else:
+            logger.error("동기화 중 예외 발생: %s", e, exc_info=True)
+            code = EXIT_ERROR
     finally:
         release_lock()
+
+    # 잠금을 푼 뒤에 알림 (토스트를 기다리는 동안 다음 회차를 막지 않게)
+    _after_run(args, code, cause)
+    return code
+
+
+def _abort_cause(e: BaseException) -> str:
+    if isinstance(e, FingerprintAbort):
+        return e.cause
+    if isinstance(e, MassChangeAbort):
+        return "mass_change"
+    return "state"  # StateError·StateSaveError·기타 SafetyAbort(--init 오용 등)
+
+
+def _is_sync_mode(args) -> bool:
+    return not (args.login or args.dry_run or args.record_fingerprint
+                or args.rebuild_map or args.list_calendars)
+
+
+def _after_run(args, code: int, cause: str | None) -> None:
+    """동기화 모드에서만: 정상이면 알림 기록 초기화, 예약 실행(--quiet)이 멈췄으면 알림.
+    알림 쪽 실패는 종료 코드에 영향을 주지 않는다."""
+    try:
+        if not _is_sync_mode(args):
+            return
+        import notify
+
+        if code == EXIT_OK:
+            notify.clear()
+        elif cause is not None and args.quiet:
+            notify.notify_stop(cause)
+    except Exception as e:
+        logging.getLogger(__name__).warning("알림 처리 생략: %s", e)
 
 
 def _is_refresh_error(e: BaseException) -> bool:
@@ -188,7 +231,10 @@ def check_fingerprint(google, ms, *, allow_record_on_init: bool) -> None:
     """실제 동기화 전 지문 확인. 다르거나 미등록이면 SafetyAbort."""
     current = current_fingerprint(google, ms)
     if current.get("outlook_folder_fallback"):
-        raise SafetyAbort("MS_CALENDAR_ID 폴더를 찾지 못해 기본 캘린더로 넘어감 — 설정 확인 필요")
+        raise FingerprintAbort(
+            "MS_CALENDAR_ID 폴더를 찾지 못해 기본 캘린더로 넘어감 — 설정 확인 필요",
+            "folder_fallback",
+        )
     stored = st.load_fingerprint()
     if stored is None and allow_record_on_init:
         st.save_fingerprint(current)
@@ -196,12 +242,14 @@ def check_fingerprint(google, ms, *, allow_record_on_init: bool) -> None:
         return
     diff = compare_fingerprint(stored, current)
     if diff == ["미등록"]:
-        raise SafetyAbort(
-            "기준 지문 미등록 — --dry-run으로 확인 후 --record-fingerprint 실행 필요"
+        raise FingerprintAbort(
+            "기준 지문 미등록 — --dry-run으로 확인 후 --record-fingerprint 실행 필요",
+            "fingerprint_unregistered",
         )
     if diff:
-        raise SafetyAbort(
-            f"연결된 계정·캘린더가 기준과 다름({', '.join(diff)}) — 동기화하지 않음"
+        raise FingerprintAbort(
+            f"연결된 계정·캘린더가 기준과 다름({', '.join(diff)}) — 동기화하지 않음",
+            "fingerprint_mismatch",
         )
 
 

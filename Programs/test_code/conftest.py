@@ -2,7 +2,7 @@
 테스트 격리 장치 (모든 테스트에 자동 적용).
 
 1. 상태 파일 경로(last_sync·event_map·fingerprint·lock)를 테스트마다 임시 폴더로 바꾼다.
-2. 실제 Outlook(COM Dispatch)·Google(API build)·브라우저 로그인 호출을 막는다.
+2. 실제 Outlook(COM Dispatch)·Google(API build)·브라우저 로그인·바탕화면 알림(토스트·팝업 프로세스) 호출을 막는다.
 3. 테스트 세션 전후로 실제 상태 파일의 해시가 같은지 확인한다.
 """
 
@@ -20,6 +20,7 @@ import dotenv  # noqa: E402
 
 dotenv.load_dotenv = lambda *a, **k: False
 
+import notify  # noqa: E402
 from sync import state  # noqa: E402
 
 _REAL_STATE_FILES = [
@@ -28,6 +29,7 @@ _REAL_STATE_FILES = [
     Path(str(state.EVENT_MAP_PATH) + ".bak"),
     state.FINGERPRINT_PATH,
     state.LOCK_PATH,
+    notify.NOTIFY_STATE_PATH,
     _PROGRAMS / "logs" / "sync.log",
 ]
 
@@ -49,6 +51,18 @@ def _real_state_untouched():
 
 class _Blocked(Exception):
     pass
+
+
+class _BlockedSubprocess:
+    """notify 모듈의 subprocess 대체: 실제 프로세스(토스트·팝업)를 띄우지 않는다."""
+
+    DEVNULL = -3
+
+    @staticmethod
+    def run(*_a, **_k):
+        raise _Blocked("테스트에서 실제 알림 호출 금지")
+
+    Popen = run
 
 
 def _blocked(*_a, **_k):
@@ -86,6 +100,9 @@ def _isolate(tmp_path, monkeypatch):
         monkeypatch.setattr(InstalledAppFlow, "run_local_server", _blocked)
     except ImportError:
         pass
+    # 바탕화면 알림: 기록 파일은 임시 폴더로, 실제 프로세스 실행은 차단
+    monkeypatch.setattr(notify, "NOTIFY_STATE_PATH", sync_dir / "notify_state.json")
+    monkeypatch.setattr(notify, "subprocess", _BlockedSubprocess)
     # main.py의 로그 폴더도 임시 폴더로 (실제 logs/sync.log에 쓰지 않음)
     import main as main_mod
 
